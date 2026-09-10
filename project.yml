@@ -1,0 +1,28 @@
+name: PeripheralWizard
+options:
+  bundleIdPrefix: com.hank
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+targets:
+  PeripheralWizard:
+    type: application
+    platform: macOS
+    sources:
+      - PeripheralWizard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hank.PeripheralWizard
+        PRODUCT_NAME: PeripheralWizard
+        INFOPLIST_FILE: PeripheralWizard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PeripheralWizard/PeripheralWizard.entitlements
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
