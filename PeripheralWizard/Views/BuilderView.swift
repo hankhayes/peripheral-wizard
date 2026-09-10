@@ -317,7 +317,14 @@ struct BuilderView: View {
             onHover: { updateHover(widget.id, $0) },
             onMoveChanged: { point in widgetDragChanged(widget, to: point) },
             onMoveEnded: { point in widgetDragEnded(widget, to: point) },
-            onResize: { length in commitResize(widget, length: length) })
+            onResize: { size in
+                // A jogwheel resizes as a square; everything else stretches along one axis.
+                if widget.shape.squareSideRange != nil {
+                    commitSquareResize(widget, side: size)
+                } else {
+                    commitResize(widget, length: size)
+                }
+            })
             .zIndex(hovered ? 1 : 0)
     }
 
@@ -521,6 +528,7 @@ struct BuilderView: View {
         Template(shape: .knob, width: 1, height: 1, label: "Knob"),
         Template(shape: .knob, width: 2, height: 2, label: "Knob 2×2"),
         Template(shape: .slider, width: 3, height: 1, label: "Slider"),
+        Template(shape: .jogwheel, width: 2, height: 2, label: "Jog Wheel"),
     ]
 
     private var palette: some View {
@@ -619,6 +627,20 @@ struct BuilderView: View {
             RoundedRectangle(cornerRadius: 6).fill(fill)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(stroke, lineWidth: 1.5))
                 .frame(height: 18)
+        case .jogwheel:
+            // A platter: rim, spindle, and one radial mark so the drop preview reads as a wheel.
+            Circle().fill(fill)
+                .overlay(Circle().stroke(stroke, lineWidth: 1.5))
+                .overlay(GeometryReader { geo in
+                    let r = min(geo.size.width, geo.size.height) / 2
+                    ZStack {
+                        Circle().stroke(stroke, lineWidth: 1).frame(width: r * 0.5, height: r * 0.5)
+                        Capsule().fill(stroke)
+                            .frame(width: max(2, r * 0.11), height: r * 0.5)
+                            .offset(y: -r * 0.5)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                })
         }
     }
 
@@ -895,11 +917,18 @@ struct BuilderView: View {
                     set: { commitResize(widget, length: $0) }), in: 1...24)
             }
 
+            if let range = widget.shape.squareSideRange {
+                Divider()
+                Stepper("Size: \(widget.width)×\(widget.height) cells", value: Binding(
+                    get: { widget.width },
+                    set: { commitSquareResize(widget, side: $0) }), in: range)
+            }
+
             Divider()
             Button(role: .destructive) { removeDraftWidget(widget.id) } label: {
                 Label("Remove Widget", systemImage: "trash")
             }
-            Text("Drag or arrow keys to move · ⌘C / ⌘X / ⌘V to copy, cut, paste · corner handle resizes a slider.")
+            Text("Drag or arrow keys to move · ⌘C / ⌘X / ⌘V to copy, cut, paste · corner handle resizes a slider or jog wheel.")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .padding(14)
@@ -1086,6 +1115,25 @@ struct BuilderView: View {
         else { draft[i].width = length; draft[i].height = 1 }
     }
 
+    /// Resize a square widget (a jogwheel) to `requested` cells per side — clamped to the shape's
+    /// own range, to the grid edge, and to the first obstacle, so it grows only into free space.
+    /// Shrinking is always allowed: the smaller square is a subset of the footprint it already has.
+    private func commitSquareResize(_ widget: LayoutWidget, side requested: Int) {
+        guard let range = widget.shape.squareSideRange,
+              let i = draft.firstIndex(where: { $0.id == widget.id }) else { return }
+        let gridMax = min(cols - widget.col, rows - widget.row)
+        let ceiling = min(widget.shape.clampedSide(requested), gridMax)
+        var side = range.lowerBound
+        while side < ceiling {
+            let next = side + 1
+            if isOccupied(col: widget.col, row: widget.row,
+                          width: next, height: next, ignoring: widget.id) { break }
+            side = next
+        }
+        draft[i].width = side
+        draft[i].height = side
+    }
+
     /// Swap a slider between horizontal and vertical, keeping its length and clamping on-grid.
     private func setOrientation(_ id: UUID, _ orientation: LayoutWidget.Orientation) {
         guard let i = draft.firstIndex(where: { $0.id == id }) else { return }
@@ -1159,19 +1207,28 @@ private struct BuilderWidgetView: View {
         guard let sig = widget.signature else { return false }
         return model.mapping(for: sig) != nil
     }
-    /// 0…1 fraction of the bound control's live value (0 when unbound).
+    /// 0…1 fraction of the bound control's live value (0 when unbound). A jog is the exception:
+    /// its raw value is a ±1 delta, not a position, so filling by it would just strobe the platter
+    /// between dim and bright as direction flips. Jogs get a steady fill and show state by angle.
     private var fraction: Double {
-        guard let v = boundControl?.lastValue else { return 0 }
-        return max(0, min(1, Double(v) / 127))
+        guard let control = boundControl else { return 0 }
+        if control.type == .jog { return 0.35 }
+        return max(0, min(1, Double(control.lastValue) / 127))
     }
 
-    // While resizing, reflect the pending length live along the slider's long axis.
+    /// Whether this shape resizes as a square (a jogwheel) rather than along one axis.
+    private var isSquareResizable: Bool { widget.shape.squareSideRange != nil }
+
+    // While resizing, reflect the pending size live — along the slider's long axis, or on both
+    // axes at once for a square widget.
     private var displayWidth: Int {
-        widget.shape == .slider && widget.orientation == .horizontal
+        if isSquareResizable { return max(1, widget.width + resizeCells) }
+        return widget.shape == .slider && widget.orientation == .horizontal
             ? max(1, widget.width + resizeCells) : widget.width
     }
     private var displayHeight: Int {
-        widget.shape == .slider && widget.orientation == .vertical
+        if isSquareResizable { return max(1, widget.height + resizeCells) }
+        return widget.shape == .slider && widget.orientation == .vertical
             ? max(1, widget.height + resizeCells) : widget.height
     }
     private var pxWidth: CGFloat { CGFloat(displayWidth) * cellSize }
@@ -1234,39 +1291,52 @@ private struct BuilderWidgetView: View {
             .onEnded { value in onMoveEnded(value.location) }
     }
 
-    /// A corner handle to stretch a selected slider along its long axis; commits a length on release
-    /// (the parent clamps it to free space).
+    /// A corner handle to stretch a selected widget: a slider along its long axis, a jogwheel as a
+    /// square. Commits a length/side on release (the parent clamps it to free space).
     @ViewBuilder
     private var resizeHandle: some View {
-        if editable, isSelected, widget.shape == .slider {
+        if editable, isSelected, widget.shape == .slider || isSquareResizable {
             Circle()
                 .fill(isBlueprint ? Color.white : Color.accentColor)
                 .frame(width: 12, height: 12)
                 .offset(x: 4, y: 4)
                 .gesture(
                     DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                        .onChanged { value in
-                            let along = widget.orientation == .vertical
-                                ? value.translation.height : value.translation.width
-                            resizeCells = Int((along / cellSize).rounded())
-                        }
+                        .onChanged { value in resizeCells = pendingResize(value.translation) }
                         .onEnded { value in
-                            let along = widget.orientation == .vertical
-                                ? value.translation.height : value.translation.width
-                            let delta = Int((along / cellSize).rounded())
-                            let base = widget.orientation == .vertical ? widget.height : widget.width
+                            let cells = pendingResize(value.translation)
                             resizeCells = 0
-                            onResize(max(1, base + delta))
+                            onResize(max(1, resizeBase + cells))
                         })
         }
+    }
+
+    /// The size this widget currently starts from when resizing — its side for a square, else the
+    /// length along its long axis.
+    private var resizeBase: Int {
+        if isSquareResizable { return widget.width }
+        return widget.orientation == .vertical ? widget.height : widget.width
+    }
+
+    /// Translate a drag into a cell delta. A square follows whichever axis you pulled furthest, so
+    /// a rough diagonal drag still resizes; the result is pre-clamped to the shape's own range so
+    /// the live preview never shows a size the commit would refuse.
+    private func pendingResize(_ translation: CGSize) -> Int {
+        let along: CGFloat = isSquareResizable
+            ? max(translation.width, translation.height)
+            : (widget.orientation == .vertical ? translation.height : translation.width)
+        let delta = Int((along / cellSize).rounded())
+        guard isSquareResizable else { return delta }
+        return widget.shape.clampedSide(resizeBase + delta) - resizeBase
     }
 
     @ViewBuilder
     private var shape: some View {
         switch widget.shape {
-        case .pad:    pad
-        case .knob:   knob
-        case .slider: slider
+        case .pad:      pad
+        case .knob:     knob
+        case .slider:   slider
+        case .jogwheel: jogwheel
         }
     }
 
@@ -1291,6 +1361,34 @@ private struct BuilderWidgetView: View {
                     .frame(width: geo.size.width, height: geo.size.height)
             }
         }
+    }
+
+    /// A jog wheel reports rotation, not position, so the platter is spun by the bound control's
+    /// accumulated tick count rather than filled by its value: 720 ticks per revolution (0.5° each)
+    /// on the Inpulse 500, which makes one turn of the wheel one turn on screen. The mark and the
+    /// spindle are what make that rotation legible — a bare circle would look static.
+    private var jogwheel: some View {
+        GeometryReader { geo in
+            let r = min(geo.size.width, geo.size.height) / 2
+            ZStack {
+                Circle().fill(fillColor)
+                Circle().stroke(borderColor, lineWidth: borderWidth)
+                Circle().stroke(indicatorColor.opacity(0.45), lineWidth: max(1, borderWidth * 0.75))
+                    .frame(width: r * 0.5, height: r * 0.5)
+                Capsule()
+                    .fill(indicatorColor)
+                    .frame(width: max(2, r * 0.11), height: r * 0.62)
+                    .offset(y: -r * 0.6)
+                    .rotationEffect(.degrees(jogAngle))
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+    }
+
+    /// The platter's on-screen angle from the bound control's accumulated rotation.
+    private var jogAngle: Double {
+        guard let ticks = boundControl?.jogTicks else { return 0 }
+        return Double(ticks) / Control.jogTicksPerRevolution * 360
     }
 
     private var slider: some View {
@@ -1399,11 +1497,11 @@ private struct BuilderInspectorView: View {
                         ForEach(ControlType.allCases) { Text($0.label).tag($0) }
                     }
                     HStack {
-                        Text("Value")
+                        Text(control.type == .jog ? "Rotation" : "Value")
                         Spacer()
-                        ProgressView(value: Double(control.lastValue), total: 127)
+                        ControlValueBar(control: control)
                             .frame(width: 90)
-                        Text("\(control.lastValue)")
+                        Text(control.valueReadout)
                             .monospacedDigit().foregroundStyle(.secondary)
                             .frame(width: 30, alignment: .trailing)
                     }

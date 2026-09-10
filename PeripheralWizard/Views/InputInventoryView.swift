@@ -253,9 +253,8 @@ struct InputInventoryView: View {
                 .frame(width: ListCol.input, alignment: .leading)
 
             HStack(spacing: 6) {
-                ProgressView(value: Double(control.lastValue), total: 127)
-                    .tint(control.lastValue > 0 ? .accentColor : .secondary)
-                Text("\(control.lastValue)")
+                ControlValueBar(control: control)
+                Text(control.valueReadout)
                     .monospacedDigit().foregroundStyle(.secondary)
                     .frame(width: 26, alignment: .trailing)
             }
@@ -523,8 +522,8 @@ private struct ControlCell: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            ProgressView(value: Double(control.lastValue), total: 127)
-                .tint(control.lastValue > 0 ? .accentColor : .secondary)
+            ControlValueBar(control: control)
+                .frame(height: 16)
 
             HStack {
                 Picker("", selection: Binding(
@@ -539,7 +538,7 @@ private struct ControlCell: View {
 
                 Spacer()
 
-                Text("\(control.lastValue)")
+                Text(control.valueReadout)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
@@ -656,5 +655,63 @@ private struct ClearConfirmationView: View {
     private func confirm() {
         onConfirm()
         dismiss()
+    }
+}
+
+/// Live-value graphic for one control. Absolute controls fill a 0–127 bar; a jog has no position
+/// to show — every message is a ±1 tick — so it mirrors the Builder's platter instead, spinning by
+/// the rotation accumulated since launch.
+struct ControlValueBar: View {
+    let control: Control
+
+    var body: some View {
+        if control.type == .jog {
+            HStack(spacing: 6) {
+                JogPlatterMark(ticks: control.jogTicks)
+                    .frame(width: 16, height: 16)
+                Text(turnsLabel)
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+        } else {
+            ProgressView(value: Double(control.lastValue), total: 127)
+                .tint(control.lastValue > 0 ? .accentColor : .secondary)
+        }
+    }
+
+    /// Accumulated rotation in turns — more legible than a raw tick count at 720 per revolution.
+    private var turnsLabel: String {
+        String(format: "%.2f turns", Double(control.jogTicks) / Control.jogTicksPerRevolution)
+    }
+}
+
+/// A miniature platter whose mark angle is the accumulated tick count — the same visual language
+/// as the Builder's jog widget, so a jog reads the same in the inventory as on the board replica.
+struct JogPlatterMark: View {
+    let ticks: Int
+
+    var body: some View {
+        GeometryReader { geo in
+            let r = min(geo.size.width, geo.size.height) / 2
+            ZStack {
+                Circle().stroke(Color.secondary.opacity(0.5), lineWidth: 1)
+                Capsule().fill(Color.accentColor)
+                    .frame(width: max(1.5, r * 0.22), height: r * 0.7)
+                    .offset(y: -r * 0.5)
+                    .rotationEffect(.degrees(Double(ticks) / Control.jogTicksPerRevolution * 360))
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+    }
+}
+
+extension Control {
+    /// The number shown beside the live-value bar. For an absolute control that's its 0–127
+    /// position; for a jog it's the last tick's direction, since position is carried by the platter.
+    var valueReadout: String {
+        guard type == .jog else { return "\(lastValue)" }
+        if lastJogDelta > 0 { return "+\(lastJogDelta)" }
+        if lastJogDelta < 0 { return "\(lastJogDelta)" }
+        return "0"
     }
 }

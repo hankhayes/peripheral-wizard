@@ -51,7 +51,7 @@ MIDI controller ─(CoreMIDI)→ MIDIEngine ─decode→ MIDIEvent ─main actor
   `AppModel` and `ActionRouter` are `@MainActor`. `MIDIEngine` is `@unchecked Sendable`.
 - **Discovery/learn mode:** MIDI doesn't advertise a device's controls, so
   `AppModel.ingest` builds the inventory as controls are actuated, inferring each
-  `ControlType` (button/toggle/slider/knob/pad) from observed values.
+  `ControlType` (button/toggle/slider/knob/jog/pad) from observed values.
 - **14-bit high-res CC:** faders that send MSB (CC 0–31) + LSB (CC N+32) pairs are
   collapsed by `HighResCCFilter` (`MIDI/HighResCC.swift`) at the top of `ingest` — it
   keeps the MSB and drops the paired LSB (only when the MSB was seen recently on the same
@@ -90,7 +90,16 @@ MIDI controller ─(CoreMIDI)→ MIDIEngine ─decode→ MIDIEvent ─main actor
   Note-off is folded into `.noteOn` with `value == 0`.
 - `Control` (`Model/Control.swift`) — inventory entry; persisted fields + runtime fields
   (runtime excluded from `Codable` via `CodingKeys`). `observe(_:)` re-infers type unless
-  user-locked. Persisted `order` is the user's drag-reorder position (grid/list); `controls(for:)`
+  user-locked. **Jog / relative encoders:** a `.jog` `ControlType` is *detected*, not guessed —
+  `looksRelative` fires once a CC has sent small deltas in both directions (values `1…8` and
+  `120…127`, `relativeTickEvidenceNeeded` = 2 each) and never an absolute value (`0` or mid-range,
+  which sets the sticky `sawAbsoluteValue`). An absolute fader can't reach both ends without
+  crossing the middle, so it can't false-positive. `observe` folds each tick (`relativeTickDelta`,
+  two's complement) into runtime `jogTicks` — a *virtual* position, `&+=` so it never traps, not
+  persisted (no hardware zero to resync to). It accumulates for a jog **candidate** too, so the
+  opening ticks of the first turn aren't lost while detection is still deciding.
+  `Control.jogTicksPerRevolution` (720, 0.5°/tick — measured on the Inpulse 500) turns ticks
+  into an angle. Persisted `order` is the user's drag-reorder position (grid/list); `controls(for:)`
   sorts by `order`, tie-breaking on kind then number so a pre-`order` inventory (every control
   still `order == 0`) keeps its old arrangement until the user drags one. New controls append
   (`order = max + 1`). `AppModel.reorderControls(_:device:)` renumbers densely.
@@ -99,8 +108,10 @@ MIDI controller ─(CoreMIDI)→ MIDIEngine ─decode→ MIDIEvent ─main actor
 - `MappingScene` (`Model/Scene.swift`) — `id` + `name` + `mappings: [Mapping]`; computed
   `mappingsBySignature` builds the routing lookup. Named to avoid SwiftUI's `Scene`.
 - `LayoutWidget` / `ControllerLayout` (`Model/Layout.swift`) — the **Builder** view's placed
-  widgets: a `shape` (knob/slider/pad) + grid `col`/`row`/`width`/`height` + `orientation` + an
-  optional `signature` binding it to a discovered control. Layout is **per device** (physical
+  widgets: a `shape` (knob/slider/pad/**jogwheel**) + grid `col`/`row`/`width`/`height` +
+  `orientation` + an optional `signature` binding it to a discovered control. `Shape.squareSideRange`
+  marks the shapes that resize as a **square** (only `.jogwheel`, `2...6`) and `clampedSide(_:)` is
+  the pure clamp both the live preview and the commit run through. Layout is **per device** (physical
   board, shared across scenes). `snapToCell(x:y:cellSize:)` is a pure/testable free function
   (plain Doubles, no SwiftUI) so the offline harness can cover the grid math.
 - `DeviceProfile` (`Model/ProfileStore.swift`) — one device's `controls` + `scenes` +
@@ -187,14 +198,19 @@ init()`).
     switches). Centering/restore uses a `ScrollViewReader` centering an invisible **laid-out** spacer
     anchor (`scrollTo(_:anchor:.center)`), masked (`scrollReady`) until applied so there's no jump.
   - **View mode** — widgets render with **no text**, driven by the bound control's live value (a pad
-    brightens, a knob rotates, a slider fills). Click a widget → a floating bottom-right inspector
+    brightens, a knob rotates, a slider fills). A **jog wheel** is the exception: its value is a ±1
+    tick, not a position, so the platter is spun by the control's *accumulated* rotation
+    (`Control.jogTicksPerRevolution`, so one turn of the wheel is one turn on screen) and keeps a
+    steady fill instead of strobing as direction flips. Click a widget → a floating bottom-right inspector
     (`BuilderInspectorView`) shows its input, live value, editable type, and mapping (a **Map…**
     button opens `MappingEditorView`). **Hovering** a widget floats a small popup above it naming the
     action it's mapped to (`mapping.summary`), or a muted *Not mapped* / *No control bound*.
   - **Edit mode** — a left palette rail (1×1 / 2×2 **knobs**, variable-length **sliders** H/V, 1×1
-    **pads**). **Drag** a shape onto the grid (or click to add at the next free cell); a live snapped
+    **pads**, and a square **jog wheel** resizable 2×2 → 6×6). **Drag** a shape onto the grid (or
+    click to add at the next free cell); a live snapped
     preview shows where it lands and turns **red** over an occupied footprint (drop refused). Placed
-    widgets can be **dragged to move** (or **arrow-key nudged**), **corner-handle resized** (sliders),
+    widgets can be **dragged to move** (or **arrow-key nudged**), **corner-handle resized** (sliders
+    along their long axis, jog wheels as a square — plus a size Stepper in the edit panel),
     flipped **Horizontal↔Vertical**, **copy/cut/pasted** (⌘C / ⌘X / ⌘V), and removed (Delete) — all
     editing a **draft** copy that only commits to the model on **Save** (Cancel discards). Paste drops
     a new **selected/highlighted** widget at a free cell with a brief accent-ring flash; it keeps the
@@ -253,6 +269,9 @@ init()`).
     Cancel), and the deferred switch applies on `onChange(of: isBuilderEditing)` once the Builder leaves
     edit. A clean (unchanged) edit session navigates freely.
 - Live inventory: type inference + user override, live value bars, actuation highlight flash.
+  A **jog** swaps the 0–127 bar for a miniature platter plus a turns count (`ControlValueBar` /
+  `JogPlatterMark` in `InputInventoryView.swift`, shared with the Builder inspector), and the number
+  column shows the last tick's direction (`Control.valueReadout`) rather than a meaningless position.
 - Mapping editor sheet per control: target → action → behavior, output range/invert for
   continuous, per-target parameter fields. Mappings live in the device's **active scene**.
 - **LED feedback:** pads dark at idle, flash on tap; per-device LEDs On/Off toolbar toggle.
@@ -403,6 +422,22 @@ Patterns that work:
   buttons don't reliably disable live as you type) requiring an exact phrase before `clearInventory`. The
   comparison **normalizes curly→straight quotes** so macOS smart-quote substitution on the apostrophe in
   "I'm" doesn't make the phrase unmatchable.
+- **Adding a persisted field to `Control` or `DeviceProfile` needs a tolerant `init(from:)`.**
+  Swift's synthesized decoder throws `keyNotFound` on a missing key **even when the property has a
+  default value** (verified — it is not the "optional gets nil" behaviour people expect), and
+  `ProfileStore.load` turns *any* throw into an empty dictionary. So one new key would silently wipe
+  every device's inventory, mappings and Builder layout on the next launch. Both types now decode
+  each post-v1 field with `decodeIfPresent ?? default`; **extend that init whenever you add a field**,
+  and cover it in the offline harness by decoding a JSON blob that lacks the new key.
+- **A jog wheel must not be routed through `ActionRouter` as `.continuous`.** The router coalesces
+  continuous values to ~60 Hz *last-value-wins per signature* (`pending[event.signature] = …`),
+  which is right for a fader and destroys a jog: the platter sends a fixed ±1 at ~400 ticks/s, so
+  most ticks are overwritten before the flush and the surviving ones are just `1`/`127` — the
+  accumulated position is gone, not merely coarsened. This is why the **wiki-wiki scratch DSP lives
+  in Jukebox, not here**: Jukebox opens CoreMIDI itself and drains every tick from an atomic on the
+  audio thread. CoreMIDI sources are multi-client, so Peripheral Wizard keeps listening to the same
+  platter at the same time — no conflict, no IPC. Peripheral Wizard's job for a jog is to
+  **represent** it (discover it, show it spinning on the board replica), not to act on it.
 - Hardware-free MIDI input for manual testing: enable the **IAC Driver** in Audio MIDI
   Setup, then `sendmidi`/`MIDIReceivedEventList` into it.
 
@@ -423,17 +458,18 @@ Patterns that work:
 - LED feedback: **basic flash-on-press shipped** (see architecture). Still to do — per-mapping
   color picker + Inpulse velocity→color palette map; driving the output-only LEDs (arrows/lines/
   clip) via an output-discovery sweep; reflecting toggle/state (not just momentary flash).
-- **True knob (endless encoder) vs slider distinction.** Today `ControlType.knob` and `.slider`
-  are just labels — inference can't tell them apart (`Control.inferredType` picks `.slider` for any
-  CC that ever saw an intermediate value; the comment in `Control.swift` notes "slider vs knob …
-  can't be told apart from MIDI alone"). A **real** knob is a **rotary/relative encoder**: it clicks
-  as it increments/decrements and has **no hard end stop**, so it sends *relative deltas* (common
-  encodings: two's-complement / offset-64 / signed-bit — e.g. `65,66,…` for CW vs `63,62,…` for CCW,
-  never latching at 0 or 127) rather than an absolute 0–127 position. To do: **detect the relative-
-  encoder pattern** during discovery (values that increment/decrement around a pivot and wrap instead
-  of pinning to the rails) and model knobs as endless/relative — accumulate a virtual position for
-  `Transform`, and let a mapping treat a knob as +/- steps (not an absolute value). Distinct symbol +
-  live rendering in the Builder (continuous rotation with no travel limit).
+- **Relative (endless) encoders: detection + rendering shipped, mapping still to do.** Discovery now
+  recognises a **two's-complement** relative encoder and types it `.jog` (`Control.looksRelative`),
+  accumulates a virtual position (`jogTicks`), and renders it as a spinning platter in the Builder and
+  as a mini-platter + turns count in the inventory. `ControlType.knob` vs `.slider` remains a pure
+  label — an *absolute* knob still can't be told from a fader, which is fine.
+  **Still to do:** (1) other relative encodings — **offset-64** (`65,66,…` CW vs `63,62,…` CCW) and
+  **signed-bit** — which look absolute to the current detector because they sit mid-range and so trip
+  `sawAbsoluteValue`; they'd need their own pattern check. (2) **Mapping a jog to anything.** A jog
+  can't use `Behavior.continuous` (see Gotchas — the router's 60 Hz coalescing destroys tick streams);
+  it needs a *relative* behavior that fires ± steps, and a target that means something for steps
+  (seek, volume nudge, scene step). Until then a jog is representational only — deliberately, since
+  the scratch use case lives in Jukebox.
 - **Help screen explaining the control kinds.** A reference panel (sheet or Help menu item)
   describing each `ControlType` — button vs toggle, slider vs knob, pad — what MIDI each sends, how
   the app **infers** the type, and when/why to override it (ties into the knob-vs-slider item above).
